@@ -5,6 +5,7 @@
 
 #include <chrono>
 #include <memory>
+#include <sstream>
 #include <thread>
 #include <vector>
 
@@ -45,8 +46,21 @@ TEST(RunLoad, SendsOnScheduleAndMeasuresFromDueTime) {
     EXPECT_EQ(samples[i].status, static_cast<int>(ResponseStatus::Ok)) << i;
     EXPECT_EQ(samples[i].hits, 2u) << i;  // "cat" and "dog" each match two documents
     EXPECT_NEAR(samples[i].due_us, static_cast<int64_t>(i) * 5000, 1) << i;
+    EXPECT_GE(samples[i].send_delay_us, 0) << i;
     EXPECT_GT(samples[i].latency_us, 0) << i;
   }
+}
+
+TEST(WriteCsv, AppendsSendDelayUsColumn) {
+  std::vector<Sample> samples(2);
+  samples[0] = {0, 1500, 250, 0, 0, 5};
+  samples[1] = {5000, 8000, 3100, 3, 1, 0};
+  std::ostringstream out;
+  write_csv(out, samples);
+  EXPECT_EQ(out.str(),
+            "seq,due_us,latency_us,status,missing,hits,send_delay_us\n"
+            "0,0,1500,0,0,5,250\n"
+            "1,5000,8000,3,1,0,3100\n");
 }
 
 TEST(RunLoad, RecordsTransportErrorsWhenNothingListens) {
@@ -61,7 +75,10 @@ TEST(RunLoad, RecordsTransportErrorsWhenNothingListens) {
   config.connections = 2;
   const auto samples = run_load(config);
   ASSERT_EQ(samples.size(), 5u);
-  for (const auto& sample : samples) EXPECT_EQ(sample.status, kTransportError);
+  for (const auto& sample : samples) {
+    EXPECT_EQ(sample.status, kTransportError);
+    EXPECT_EQ(sample.send_delay_us, -1);  // never sent because connect failed
+  }
 }
 
 }  // namespace

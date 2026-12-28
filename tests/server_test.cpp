@@ -1,4 +1,5 @@
 #include "server.hpp"
+#include "trace.hpp"
 
 #include <gtest/gtest.h>
 
@@ -448,4 +449,44 @@ TEST(FrameServer, FullQueueRepliesOverloadedAndKeepsConnection) {
   const auto later = ask(shed, 4);  // the shed connection still works
   ASSERT_TRUE(later);
   EXPECT_EQ(later->status, ResponseStatus::Ok);
+}
+
+TEST(ShardTrace, SamplingHelperMatchesModuloContract) {
+  EXPECT_FALSE(should_trace(1, 0));
+  EXPECT_FALSE(should_trace(100, 0));
+  EXPECT_TRUE(should_trace(1, 1));
+  EXPECT_TRUE(should_trace(2, 1));
+  EXPECT_FALSE(should_trace(1, 100));
+  EXPECT_FALSE(should_trace(99, 100));
+  EXPECT_TRUE(should_trace(100, 100));
+  EXPECT_TRUE(should_trace(200, 100));
+}
+
+TEST(ShardTrace, HandleRequestPopulatesTraceOutcomes) {
+  const InvertedIndex index(kCorpus, compute_global_stats(kCorpus));
+  ShardTrace ok_trace;
+  const auto ok = handle_request(index, request_frame(1, "cat dog"),
+                                 Clock::now() - std::chrono::milliseconds(5), &ok_trace);
+  ASSERT_TRUE(ok);
+  EXPECT_STREQ(ok_trace.outcome, "ok");
+  EXPECT_EQ(ok_trace.hits, 3u);
+  EXPECT_GE(ok_trace.search_us, 0);
+
+  ShardTrace expired_trace;
+  const Frame expired{MsgType::QueryRequest, 2, encode_request({10, 1000, "cat"})};
+  EXPECT_FALSE(
+      handle_request(index, expired, Clock::now() - std::chrono::seconds(1), &expired_trace));
+  EXPECT_STREQ(expired_trace.outcome, "expired");
+  EXPECT_EQ(expired_trace.hits, 0u);
+  EXPECT_EQ(expired_trace.search_us, 0);
+
+  // Also verify expiry check still happens after decode when tracing is off.
+  EXPECT_FALSE(handle_request(index, expired, Clock::now() - std::chrono::seconds(1), nullptr));
+
+  ShardTrace bad_trace;
+  ASSERT_TRUE(
+      handle_request(index, {MsgType::QueryRequest, 3, {1, 2, 3}}, Clock::now(), &bad_trace));
+  EXPECT_STREQ(bad_trace.outcome, "bad_request");
+  EXPECT_EQ(bad_trace.hits, 0u);
+  EXPECT_EQ(bad_trace.search_us, 0);
 }

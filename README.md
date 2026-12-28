@@ -126,7 +126,53 @@ python3 -m venv .venv
 .venv/bin/python scripts/plot.py
 ```
 
-Results: [bench/summary.csv](bench/summary.csv) and one row per request in `bench/results/` (`seq,due_us,latency_us,status,missing,hits`).
+Results: [bench/summary.csv](bench/summary.csv) and one row per request in `bench/results/` (`seq,due_us,latency_us,status,missing,hits,send_delay_us`, where `send_delay_us` is measured immediately before `send_all` after connecting and encoding, minus scheduled `due_us`, or `-1` if the request was never sent).
+
+### Request tracing
+
+Pass `--trace-every N` to `shard` and `coordinator` (`0` off, default; `1` every request; `N` every admitted internal `req_id` where `req_id % N == 0`). Tracing uses local monotonic microsecond offsets only, adds no wire protocol fields or dependencies, and never logs query text. When `--trace-every 0`, no extra timestamps are taken; when enabled on the coordinator, one `steady_clock::now()` timestamp is taken at handler entry before decode so `queue_us` covers receive-to-handler-entry wait, and `total_us` spans from receipt through response encoding (including `queue_us`). Sampled records are emitted as thread-safe single-line `key=value` entries on stderr (`trace=coord`, `trace=coord_shard`, `trace=shard`).
+
+Set `TRACE_EVERY=100` when running `scripts/bench.sh` to enable tracing on all servers and save stderr logs in `bench/results/<label>-<qps>.traces/` (gitignored). `scripts/bench.sh` validates `label` and `QPS` before writing, refuses existing `.traces/` directories rather than deleting them, and starts a fresh cluster per QPS rate for both `TRACE_EVERY=0` and `TRACE_EVERY>0` so runs stay comparable and internal `req_id` / `client_id = seq + 1` stay unique per run. Join a run's trace logs and CSV with the stdlib report script:
+
+```bash
+BIN=build-rel/kretrieve QPS="250 1000" DURATION=30 TRACE_EVERY=100 scripts/bench.sh traced-1
+python3 scripts/trace_report.py --traces bench/results/traced-1-1000.traces \
+  --csv bench/results/traced-1-1000.csv --top 5
+```
+
+The report joins coordinator and shard entries by `(req_id, port)` and CSV rows by `client_id = seq + 1`, identifies the critical path as the latest completing logical shard (`max(end_us)`), reports hedge/failover attempts and incomplete/malformed logs, refuses ambiguous `(req_id, port)` joins with an explicit warning (including when multiple attempts share a port for the same `req_id` even if only one shard log is present), and keeps client, coordinator, and shard clocks separate (it never sums parallel durations or subtracts timestamps across processes/hosts). When no CSV is provided, it ranks by `coord.total_us` (which already includes `queue_us`).
+
+**Slow trace example** (from `lon35r2-on-1-1000`, 1,000 offered QPS, 156 sampled queries, 0 incomplete/missing/ambiguous/malformed):
+
+```text
+#1 req_id=500 client_id=940 rank_by=client_latency_us rank_us=145624 missing=0 hits=10 flags=parallel_overlap
+  client(local): send_delay_us=9332 latency_us=145624 status=0 missing=0
+  coord(local):  queue_us=88386 total_us=125325 merge_us=7 shards=3 status=ok
+  critical_path: shard=2 mode=direct winner=primary port=44621 outcome=ok coord_interval=[506..33384]us pool_wait_us=194 rpc_us=32878
+     shard=0 mode=direct winner=primary outcome=ok submit_us=2 start_us=82 pool_wait_us=80 end_us=12962 rpc_us=12880
+       attempt=primary port=34623 coord_interval=[82..12894]us outcome=ok | shard(local): queue_us=9377 delay_us=0 search_us=381 total_us=437 hits=10 outcome=ok
+     shard=1 mode=direct winner=primary outcome=ok submit_us=56 start_us=356 pool_wait_us=300 end_us=14028 rpc_us=13672
+       attempt=primary port=42449 coord_interval=[357..13982]us outcome=ok | shard(local): queue_us=3866 delay_us=0 search_us=6832 total_us=6891 hits=10 outcome=ok
+   * shard=2 mode=direct winner=primary outcome=ok submit_us=312 start_us=506 pool_wait_us=194 end_us=33384 rpc_us=32878
+       attempt=primary port=44621 coord_interval=[506..33308]us outcome=ok | shard(local): queue_us=9385 delay_us=0 search_us=524 total_us=581 hits=10 outcome=ok
+```
+
+On this saturated query, the client waited 9.33 ms before `send_all`, the coordinator waited 88.39 ms in queue before handler entry (`total_us=125.33 ms` from receipt through response encoding, with `merge_us=7 µs`), and the critical path was shard 2 (`coord_interval=[506..33384] µs`). On shard 2's own clock, worker queue wait was 9.39 ms and `index.search` took 0.52 ms (`total_us=0.58 ms`).
+
+**Overhead measurement** (same `RelWithDebInfo` binary `build-rel/kretrieve`, alternating `TRACE_EVERY=0` vs `TRACE_EVERY=100`, 3 repeats, 30 s per rate, identical fresh cluster starts per QPS rate for both modes; median and min–max range):
+
+| Offered QPS | Metric | `TRACE_EVERY=0` | `TRACE_EVERY=100` | Change |
+|---:|---|---:|---:|---:|
+| 250 | Throughput (`Ok`/s) | 250.00 (249.47–250.00) | 250.00 (250.00–250.00) | +0.00 (+0.00%) |
+| 250 | p50 (`Ok`) | 4.66 ms (4.24–5.56) | 4.34 ms (4.33–5.06) | -0.32 ms (-6.82%) |
+| 250 | p99 (`Ok`) | 44.62 ms (9.44–99.57) | 12.74 ms (11.15–49.06) | -31.88 ms (-71.45%) |
+| 250 | Overloaded | 0.00% (0.00–0.21%) | 0.00% (0.00–0.00%) | +0.00 pp |
+| 1,000 | Throughput (`Ok`/s) | 648.50 (602.17–758.63) | 529.77 (521.20–604.57) | -118.73 (-18.31%) |
+| 1,000 | p50 (`Ok`) | 35.37 ms (30.50–39.12) | 42.63 ms (39.03–42.76) | +7.26 ms (+20.51%) |
+| 1,000 | p99 (`Ok`) | 69.46 ms (49.90–71.70) | 118.95 ms (66.61–140.83) | +49.49 ms (+71.25%) |
+| 1,000 | Overloaded | 35.15% (24.14–39.78%) | 47.02% (39.54–47.88%) | +11.87 pp (+33.78%) |
+
+**Limitations.** Run-to-run variance on this single shared host was large in both modes: at 250 QPS, `off-3` had 16 overloaded replies (0.21%) and p99 `99.57 ms` while `on-3` had 0 overloaded and p99 `11.15 ms`; at 1,000 QPS, `off-3` (`602.17` Ok/s, p50 `39.12 ms`, p99 `69.46 ms`) and `on-3` (`604.57` Ok/s, p50 `39.03 ms`, p99 `66.61 ms`) overlapped, while `on-1` and `on-2` were slower and included 3 and 9 incomplete replies (0.01% and 0.03%). Because the observed spread overlaps across modes and `TRACE_EVERY=100` produced ~156–181 sampled queries per 30 s, these runs do not isolate the exact cost of tracing from host variance. Raw logs and CSVs stay in gitignored `bench/results/`.
 
 ## Run with Docker
 

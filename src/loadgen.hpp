@@ -27,8 +27,9 @@ struct LoadConfig {
 constexpr int kTransportError = -1;  // Sample::status when no valid reply arrived
 
 struct Sample {
-  int64_t due_us = 0;            // scheduled send time, relative to the run start
-  int64_t latency_us = 0;        // reply time minus *scheduled* time (no coordinated omission)
+  int64_t due_us = 0;          // scheduled send time, relative to the run start
+  int64_t latency_us = 0;      // reply time minus *scheduled* time (no coordinated omission)
+  int64_t send_delay_us = -1;  // send_all start (after connect+encode) minus due; -1 if never sent
   int status = kTransportError;  // ResponseStatus value, or kTransportError
   uint32_t missing = 0;          // missing shard count
   uint32_t hits = 0;

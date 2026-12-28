@@ -19,14 +19,17 @@ using std::chrono::microseconds;
 constexpr auto kReplyTimeout = std::chrono::seconds(5);
 
 // One request on fd (connecting first if needed). Leaves fd closed after a failure.
+// Records send_delay_us immediately before send_all (leaves -1 if never sent).
 void send_one(const LoadConfig& config, Fd& fd, uint64_t req_id, const std::string& query,
-              Sample& sample) {
+              Clock::time_point due, Sample& sample) {
   try {
     const auto deadline = Clock::now() + kReplyTimeout;
     if (fd.get() < 0) fd = connect_tcp(config.host, config.port, deadline);
     const Frame frame{MsgType::QueryRequest, req_id,
                       encode_request({config.k, config.budget_us, query})};
-    if (send_all(fd.get(), encode_frame(frame), deadline)) {
+    const auto wire = encode_frame(frame);
+    sample.send_delay_us = std::chrono::duration_cast<microseconds>(Clock::now() - due).count();
+    if (send_all(fd.get(), wire, deadline)) {
       const auto reply = read_frame(fd.get(), deadline);
       if (reply && reply->type == MsgType::QueryResponse && reply->req_id == req_id) {
         if (const auto response = decode_response(reply->body)) {
@@ -65,7 +68,7 @@ std::vector<Sample> run_load(const LoadConfig& config) {
       std::this_thread::sleep_until(due);
       auto& sample = samples[i];
       sample.due_us = std::chrono::duration_cast<microseconds>(due - start).count();
-      send_one(config, fd, i + 1, config.queries[i % config.queries.size()], sample);
+      send_one(config, fd, i + 1, config.queries[i % config.queries.size()], due, sample);
       sample.latency_us = std::chrono::duration_cast<microseconds>(Clock::now() - due).count();
     }
   };
@@ -83,11 +86,11 @@ int64_t percentile(std::span<const int64_t> sorted, double q) {
 }
 
 void write_csv(std::ostream& out, std::span<const Sample> samples) {
-  out << "seq,due_us,latency_us,status,missing,hits\n";
+  out << "seq,due_us,latency_us,status,missing,hits,send_delay_us\n";
   for (size_t i = 0; i < samples.size(); ++i) {
     const auto& s = samples[i];
     out << i << ',' << s.due_us << ',' << s.latency_us << ',' << s.status << ',' << s.missing << ','
-        << s.hits << '\n';
+        << s.hits << ',' << s.send_delay_us << '\n';
   }
 }
 
