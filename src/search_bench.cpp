@@ -2,9 +2,9 @@
 //
 // Builds one unsharded index from a corpus file, warms up, then replays a fixed
 // rare, common and mixed query and reports per-class throughput and p50/p99
-// latency. Construction, search and the deterministic checksum over the returned
-// hit IDs are timed separately, so consuming results never pollutes the search
-// latency figures.
+// latency. Construction and search are timed separately; the returned hit IDs are
+// folded into a deterministic checksum outside the timed search loop, so consuming
+// results never pollutes the search latency figures.
 //
 // Usage: search_bench --input <corpus.tsv> [--k <N>] [--iterations <N>]
 #include "corpus.hpp"
