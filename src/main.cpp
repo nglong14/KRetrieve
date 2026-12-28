@@ -6,6 +6,7 @@
 #include "prepare.hpp"
 #include "protocol.hpp"
 #include "server.hpp"
+#include "trace.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -36,10 +37,12 @@ int usage(const char* argv0) {
                "  shard --stats <global_stats.bin> --partition <shard-N.tsv> --port <P>\n"
                "        [--host 127.0.0.1] [--max-connections 64] [--workers <N>]\n"
                "        [--max-queue 16] [--latency-ms <A>[-<B>]] [--latency-prob 1]\n"
+               "        [--trace-every 0]\n"
                "  query --port <P> --query <text> [--host 127.0.0.1] [--k 10] [--budget-us 0]\n"
                "  coordinator --shards <host:port,...> --port <P>\n"
                "        [--host 127.0.0.1] [--max-connections 64] [--workers <N>]\n"
                "        [--max-queue 16] [--replicas <host:port,...> [--hedge-ms <N>]]\n"
+               "        [--trace-every 0]\n"
                "  loadgen --port <P> --qps <N> --duration <seconds> --queries <file>\n"
                "        --out <results.csv> [--host 127.0.0.1] [--k 10] [--budget-us 0]\n"
                "        [--connections 32]\n",
@@ -105,6 +108,10 @@ size_t max_queue(const Options& options) {
       "--max-queue", 0);
 }
 
+uint64_t trace_every(const Options& options) {
+  return parse_number<uint64_t>(optional(options, "--trace-every", "0"), "--trace-every", 0);
+}
+
 // Injected shard latency for experiments: with probability `prob`, sleep min_ms..max_ms.
 struct InjectedLatency {
   uint32_t min_ms = 0;
@@ -162,13 +169,9 @@ kretrieve::InvertedIndex load_index(const std::filesystem::path& stats_path,
   return kretrieve::InvertedIndex(documents, std::move(stats));  // document text is dropped here
 }
 
-// Serve frames with handler until SIGINT/SIGTERM. Reads --host, --port,
-// --max-connections, --workers, --max-queue.
-int serve(const kretrieve::RequestHandler& handler, const Options& options) {
-  const auto port = parse_number<uint16_t>(required(options, "--port"), "--port", 0);
-  const auto host = optional(options, "--host", "127.0.0.1");
-  auto listener = kretrieve::listen_tcp(host, port);
-  const auto bound_port = kretrieve::local_port(listener.get());
+// Serve frames on an already-bound listener until SIGINT/SIGTERM.
+int serve_listener(const kretrieve::RequestHandler& handler, kretrieve::Fd listener,
+                   const std::string& host, uint16_t bound_port, const Options& options) {
   kretrieve::FrameServer server(handler, std::move(listener), max_connections(options),
                                 workers(options), max_queue(options));
 
@@ -191,41 +194,82 @@ int serve(const kretrieve::RequestHandler& handler, const Options& options) {
   return 0;
 }
 
+// Serve frames with handler until SIGINT/SIGTERM. Reads --host, --port,
+// --max-connections, --workers, --max-queue.
+int serve(const kretrieve::RequestHandler& handler, const Options& options) {
+  const auto port = parse_number<uint16_t>(required(options, "--port"), "--port", 0);
+  const auto host = optional(options, "--host", "127.0.0.1");
+  auto listener = kretrieve::listen_tcp(host, port);
+  const auto bound_port = kretrieve::local_port(listener.get());
+  return serve_listener(handler, std::move(listener), host, bound_port, options);
+}
+
 int run_shard(int argc, char** argv) {
   const auto options =
       parse_options(argc, argv,
                     {"--stats", "--partition", "--port", "--host", "--max-connections", "--workers",
-                     "--max-queue", "--latency-ms", "--latency-prob"});
+                     "--max-queue", "--latency-ms", "--latency-prob", "--trace-every"});
   const auto stats = required(options, "--stats");
   const auto partition = required(options, "--partition");
   // Validate the remaining options before the slow index build.
-  parse_number<uint16_t>(required(options, "--port"), "--port", 0);
+  const auto port = parse_number<uint16_t>(required(options, "--port"), "--port", 0);
+  const auto host = optional(options, "--host", "127.0.0.1");
   max_connections(options);
   workers(options);
   max_queue(options);
   const auto latency = injected_latency(options);
+  const auto trace_n = trace_every(options);
 
   const auto index = load_index(stats, partition);
-  return serve(
-      [&index, latency](const kretrieve::Frame& request, kretrieve::Clock::time_point received) {
+  auto listener = kretrieve::listen_tcp(host, port);
+  const auto bound_port = kretrieve::local_port(listener.get());
+  return serve_listener(
+      [&index, latency, trace_n, bound_port](const kretrieve::Frame& request,
+                                             kretrieve::Clock::time_point received) {
+        const bool trace = request.type == kretrieve::MsgType::QueryRequest &&
+                           kretrieve::should_trace(request.req_id, trace_n);
+        const auto worker_start = trace ? kretrieve::Clock::now() : kretrieve::Clock::time_point{};
+        int64_t delay_us = 0;
         if (latency) {
           // Blocks this worker on purpose, like a slow disk would.
           thread_local std::mt19937 rng{std::random_device{}()};
           if (std::bernoulli_distribution(latency->prob)(rng)) {
             std::uniform_int_distribution<uint32_t> ms(latency->min_ms, latency->max_ms);
+            const auto sleep_start =
+                trace ? kretrieve::Clock::now() : kretrieve::Clock::time_point{};
             std::this_thread::sleep_for(std::chrono::milliseconds(ms(rng)));
+            if (trace) delay_us = kretrieve::elapsed_us(sleep_start, kretrieve::Clock::now());
           }
         }
-        return kretrieve::handle_request(index, request, received);
+        if (!trace) return kretrieve::handle_request(index, request, received);
+
+        kretrieve::ShardTrace shard_trace;
+        auto response = kretrieve::handle_request(index, request, received, &shard_trace);
+        const int64_t queue_us = kretrieve::elapsed_us(received, worker_start);
+        const int64_t total_us = kretrieve::elapsed_us(worker_start, kretrieve::Clock::now());
+        char line[256];
+        const int n = std::snprintf(
+            line, sizeof line,
+            "trace=shard req_id=%llu port=%u queue_us=%lld delay_us=%lld search_us=%lld "
+            "total_us=%lld hits=%zu outcome=%s\n",
+            static_cast<unsigned long long>(request.req_id), unsigned{bound_port},
+            static_cast<long long>(queue_us), static_cast<long long>(delay_us),
+            static_cast<long long>(shard_trace.search_us), static_cast<long long>(total_us),
+            shard_trace.hits, shard_trace.outcome);
+        if (n > 0) {
+          kretrieve::emit_trace_line(
+              {line, std::min<size_t>(static_cast<size_t>(n), sizeof(line) - 1)});
+        }
+        return response;
       },
-      options);
+      std::move(listener), host, bound_port, options);
 }
 
 int run_coordinator(int argc, char** argv) {
   const auto options =
       parse_options(argc, argv,
                     {"--shards", "--replicas", "--port", "--host", "--max-connections", "--workers",
-                     "--max-queue", "--hedge-ms"});
+                     "--max-queue", "--hedge-ms", "--trace-every"});
   const auto shards = kretrieve::parse_shard_list(required(options, "--shards"));
   const auto replicas = options.contains("--replicas")
                             ? kretrieve::parse_shard_list(required(options, "--replicas"))
@@ -234,13 +278,15 @@ int run_coordinator(int argc, char** argv) {
       options.contains("--hedge-ms")
           ? parse_number<uint32_t>(required(options, "--hedge-ms"), "--hedge-ms", 1)
           : 0};
+  const auto trace_n = trace_every(options);
   // Same default as FrameServer: min(connection cap, CPU count) workers serve queries at once.
   const size_t concurrent =
       workers(options) != 0 ? workers(options)
                             : std::min(max_connections(options),
                                        size_t{std::max(1u, std::thread::hardware_concurrency())});
   // One fan-out thread per shard per concurrently served query.
-  kretrieve::Coordinator coordinator(shards, shards.size() * concurrent, replicas, hedge_after);
+  kretrieve::Coordinator coordinator(shards, shards.size() * concurrent, replicas, hedge_after,
+                                     trace_n);
   return serve(
       [&coordinator](const kretrieve::Frame& request, kretrieve::Clock::time_point received) {
         return coordinator.handle(request, received);

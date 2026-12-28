@@ -6,16 +6,26 @@
 #include "protocol.hpp"
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <optional>
 
 namespace kretrieve {
 
+// Local monotonic timings (microseconds) owned by handle_request when tracing is enabled.
+// Worker-level queue wait, injected delay, and total duration are owned by the server handler.
+struct ShardTrace {
+  int64_t search_us = 0;
+  size_t hits = 0;
+  const char* outcome = "ok";
+};
+
 // Answer one request frame. nullopt means "close the connection without a reply":
 // a non-QueryRequest frame, or a request whose budget_us ran out since `received`
 // (the coordinator has already given up on it). A malformed body yields BadRequest.
 std::optional<Frame> handle_request(const InvertedIndex& index, const Frame& request,
-                                    Clock::time_point received = Clock::now());
+                                    Clock::time_point received = Clock::now(),
+                                    ShardTrace* trace = nullptr);
 
 // Called concurrently from worker threads with the time the frame was read off the
 // socket, so queueing counts against the budget. Same nullopt contract as handle_request.

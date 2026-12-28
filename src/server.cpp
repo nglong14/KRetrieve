@@ -1,4 +1,5 @@
 #include "server.hpp"
+#include "trace.hpp"
 
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -26,23 +27,36 @@
 namespace kretrieve {
 
 std::optional<Frame> handle_request(const InvertedIndex& index, const Frame& request,
-                                    Clock::time_point received) {
-  if (request.type != MsgType::QueryRequest) return std::nullopt;
+                                    Clock::time_point received, ShardTrace* trace) {
+  if (request.type != MsgType::QueryRequest) {
+    if (trace) trace->outcome = "bad_type";
+    return std::nullopt;
+  }
   QueryResponse response;
   if (const auto query = decode_request(request.body)) {
     // Compare elapsed time, not received + budget: any client can send a huge budget_us.
+    // Always check expiry after decoding using the current clock, whether tracing or not.
     const auto elapsed =
         std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - received).count();
     if (query->budget_us != 0 && static_cast<uint64_t>(elapsed) >= query->budget_us) {
+      if (trace) trace->outcome = "expired";
       return std::nullopt;  // expired: the caller stopped waiting
     }
     try {
+      const auto search_start = trace ? Clock::now() : Clock::time_point{};
       response.hits = index.search(query->query, query->k);
+      if (trace) {
+        trace->search_us = elapsed_us(search_start, Clock::now());
+        trace->hits = response.hits.size();
+        trace->outcome = "ok";
+      }
     } catch (const std::exception&) {
       response.status = ResponseStatus::InternalError;
+      if (trace) trace->outcome = "internal_error";
     }
   } else {
     response.status = ResponseStatus::BadRequest;
+    if (trace) trace->outcome = "bad_request";
   }
   return Frame{MsgType::QueryResponse, request.req_id, encode_response(response)};
 }
