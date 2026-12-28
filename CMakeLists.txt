@@ -75,5 +75,7 @@ if(BUILD_TESTING)
   add_test(NAME CoordinatorCli
     COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/coordinator_cli_test.sh"
       $<TARGET_FILE:kretrieve> "${CMAKE_CURRENT_BINARY_DIR}")
-  set_tests_properties(PrepareCli ShardCli CoordinatorCli PROPERTIES TIMEOUT 60)
+  add_test(NAME PlotSummarize
+    COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/plot_test.py")
+  set_tests_properties(PrepareCli ShardCli CoordinatorCli PlotSummarize PROPERTIES TIMEOUT 60)
 endif()
