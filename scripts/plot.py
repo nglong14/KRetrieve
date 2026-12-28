@@ -12,12 +12,10 @@ import os
 import sys
 from collections import defaultdict
 
-import matplotlib
-
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt  # noqa: E402
-
 OK, OVERLOADED = 0, 3
+
+# Latency budget for a "good" (complete, on-time) reply, in microseconds.
+GOOD_LATENCY_US = 50000
 
 
 def percentile(sorted_values, q):
@@ -29,14 +27,19 @@ def percentile(sorted_values, q):
 
 
 def summarize(path):
-    latencies, incomplete, overloaded, errors = [], 0, 0, 0
+    latencies, within_50ms, incomplete, overloaded, errors = [], 0, 0, 0, 0
     with open(path) as f:
         for row in csv.DictReader(f):
             status = int(row["status"])
             if status == OK:
                 # Ok replies only: shed (Overloaded) replies are fast and would hide the tail.
-                latencies.append(int(row["latency_us"]) / 1000)
-                incomplete += int(row["missing"]) > 0
+                latency_us = int(row["latency_us"])
+                latencies.append(latency_us / 1000)
+                missing = int(row["missing"])
+                incomplete += missing > 0
+                # A "good" reply is complete and arrives within the budget of its
+                # *scheduled* send time (latency_us already excludes coordinated omission).
+                within_50ms += missing == 0 and latency_us <= GOOD_LATENCY_US
             elif status == OVERLOADED:
                 overloaded += 1
             else:
@@ -48,6 +51,7 @@ def summarize(path):
         "p50_ms": percentile(latencies, 0.50),
         "p95_ms": percentile(latencies, 0.95),
         "p99_ms": percentile(latencies, 0.99),
+        "within_50ms_pct": 100 * within_50ms / n,
         "incomplete_pct": 100 * incomplete / n,
         "overloaded_pct": 100 * overloaded / n,
         "error_pct": 100 * errors / n,
@@ -55,6 +59,11 @@ def summarize(path):
 
 
 def main():
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt  # noqa: E402
+
     root = sys.argv[1] if len(sys.argv) > 1 else "bench"
     os.chdir(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
     runs = defaultdict(dict)  # label -> qps -> summary
@@ -66,7 +75,7 @@ def main():
 
     with open(f"{root}/summary.csv", "w", newline="") as f:
         fields = ["label", "qps", "samples", "p50_ms", "p95_ms", "p99_ms",
-                  "incomplete_pct", "overloaded_pct", "error_pct"]
+                  "within_50ms_pct", "incomplete_pct", "overloaded_pct", "error_pct"]
         writer = csv.DictWriter(f, fieldnames=fields, lineterminator="\n")
         writer.writeheader()
         for label in sorted(runs):
