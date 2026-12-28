@@ -46,6 +46,23 @@ Run it yourself with `./run_demo.sh`.
 
 Input is one `unsigned_document_id<TAB>text` per line, with unique IDs. Tokenization lowercases ASCII, splits on non-alphanumeric characters, removes built-in English stopwords, and does not stem. Empty text is allowed; an empty corpus is not.
 
+## In-process search benchmark
+
+`search_bench` builds one unsharded BM25 index in process, warms up, then replays a
+fixed rare, common and mixed query. Construction and search are timed separately; the
+returned hit IDs are folded into a deterministic FNV-1a checksum outside the timed
+search loop, so consuming results never pollutes the latency figures. Per class it
+prints throughput (queries/s), p50/p99 search latency in microseconds, and the checksum.
+
+The rare query uses the term with the smallest document frequency, the common query
+the term with the largest, and the mixed query combines both; a corpus whose terms all
+share one document frequency is rejected. Selection is deterministic, so two runs on
+the same corpus print identical checksums:
+
+```bash
+./build/search_bench --input bench/data/corpus.tsv --iterations 10000
+```
+
 ## Run three shards
 
 Use the example `corpus.tsv` above. Start the shards in the background, then run the coordinator:

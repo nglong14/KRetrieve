@@ -40,6 +40,9 @@ endif()
 add_executable(kretrieve src/main.cpp)
 target_link_libraries(kretrieve PRIVATE kretrieve_core)
 
+add_executable(search_bench src/search_bench.cpp)
+target_link_libraries(search_bench PRIVATE kretrieve_core)
+
 include(CTest)
 if(BUILD_TESTING)
   include(FetchContent)
@@ -64,6 +67,10 @@ if(BUILD_TESTING)
 
   include(GoogleTest)
   gtest_discover_tests(kretrieve_tests PROPERTIES TIMEOUT 60)
+  add_test(NAME SearchBenchCli
+    COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/search_bench_cli_test.sh"
+      $<TARGET_FILE:search_bench> "${CMAKE_CURRENT_BINARY_DIR}")
+  set_tests_properties(SearchBenchCli PROPERTIES TIMEOUT 60)
   add_test(NAME PrepareCli
     COMMAND ${CMAKE_COMMAND}
       "-DKRETRIEVE=$<TARGET_FILE:kretrieve>"
