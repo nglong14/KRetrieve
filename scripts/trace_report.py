@@ -168,7 +168,11 @@ def load_csv_by_client_id(path):
                 }
                 if "send_delay_us" in row and row["send_delay_us"] != "":
                     entry["send_delay_us"] = int(row["send_delay_us"])
-                rows[seq + 1] = entry
+                client_id = seq + 1
+                if client_id in rows:
+                    malformed += 1
+                    continue
+                rows[client_id] = entry
             except (KeyError, TypeError, ValueError):
                 malformed += 1
     return rows, malformed

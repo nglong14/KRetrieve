@@ -89,6 +89,12 @@ if(BUILD_TESTING)
     COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/plot_test.py")
   add_test(NAME TraceReport
     COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/trace_report_test.py")
-  set_tests_properties(PrepareCli ShardCli CoordinatorCli TraceCli PlotSummarize TraceReport
+  add_test(NAME WorkerReport
+    COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/worker_report_test.py")
+  add_test(NAME WorkerCli
+    COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/worker_cli_test.sh"
+      $<TARGET_FILE:kretrieve> "${CMAKE_CURRENT_BINARY_DIR}")
+  set_tests_properties(WorkerCli PROPERTIES TIMEOUT 60)
+  set_tests_properties(PrepareCli ShardCli CoordinatorCli TraceCli PlotSummarize TraceReport WorkerReport
     PROPERTIES TIMEOUT 60)
 endif()

@@ -7,6 +7,8 @@
 #      passes --trace-every to all servers and saves stderr logs under
 #      bench/results/<label>-<qps>.traces/). Starts a fresh cluster per QPS rate for both
 #      TRACE_EVERY=0 and TRACE_EVERY>0 so runs stay comparable and IDs never mix.
+#      BENCH_WORKERS (coordinator workers, 8), BENCH_CPU (0; set to 1 for per-process CPU
+#      and context switches in <label>-<qps>.cpu), BENCH_PERF (empty; cpu, sched or wait).
 set -euo pipefail
 
 label=${1:?usage: scripts/bench.sh <label> [shard flags...]}
@@ -17,6 +19,9 @@ qps_list=${QPS-100 250 500 1000 2000 4000}
 duration=${DURATION-10}
 budget_us=${BUDGET_US-200000}
 trace_every=${TRACE_EVERY-0}
+workers=${BENCH_WORKERS-8}
+measure_cpu=${BENCH_CPU-0}
+profile=${BENCH_PERF-}
 data=bench/data
 results=bench/results
 
@@ -26,20 +31,39 @@ results=bench/results
   exit 2
 }
 [[ $trace_every =~ ^[0-9]+$ ]] || { echo "TRACE_EVERY must be a non-negative integer" >&2; exit 2; }
+[[ $workers =~ ^[1-9][0-9]*$ ]] || { echo "BENCH_WORKERS must be a positive integer" >&2; exit 2; }
+[[ $measure_cpu == 0 || $measure_cpu == 1 ]] || { echo "BENCH_CPU must be 0 or 1" >&2; exit 2; }
+case $profile in
+  ''|cpu|sched|wait) ;;
+  *) echo "BENCH_PERF must be empty, cpu, sched or wait" >&2; exit 2 ;;
+esac
+if [[ $profile == cpu || $profile == sched ]] && ! command -v perf >/dev/null; then
+  echo "BENCH_PERF requires Linux perf" >&2
+  exit 1
+fi
 [[ -n ${qps_list// /} ]] || { echo "QPS must not be empty" >&2; exit 2; }
 for qps in $qps_list; do
   [[ $qps =~ ^[1-9][0-9]*$ ]] || { echo "invalid QPS (want positive integer): $qps" >&2; exit 2; }
 done
 [[ -x $bin ]] || { echo "build $bin first" >&2; exit 1; }
 
-if [[ $trace_every != 0 ]]; then
-  for qps in $qps_list; do
-    if [[ -e "$results/$label-$qps.traces" ]]; then
-      echo "trace directory already exists (use a fresh label): $results/$label-$qps.traces" >&2
+for qps in $qps_list; do
+  base="$results/$label-$qps"
+  if [[ $trace_every != 0 && -e $base.traces ]]; then
+    echo "trace directory already exists (use a fresh label): $base.traces" >&2
+    exit 1
+  fi
+  for path in "$base.cpu" "$base.perf"; do
+    if [[ -e $path ]]; then
+      echo "artifact already exists (use a fresh label): $path" >&2
       exit 1
     fi
   done
-fi
+  if [[ ( $measure_cpu == 1 || -n $profile ) && -e $base.csv ]]; then
+    echo "artifact already exists (use a fresh label): $base.csv" >&2
+    exit 1
+  fi
+done
 
 mkdir -p "$results"
 
@@ -49,10 +73,12 @@ mkdir -p "$results"
 run=$(mktemp -d)
 qps_run=
 pids=()
+processes=()
 stop_cluster() {
   for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
   wait 2>/dev/null || true
   pids=()
+  processes=()
 }
 cleanup() {
   stop_cluster
@@ -76,7 +102,8 @@ start() {
   else
     "$bin" "$@" --port 0 >"$out" &
   fi
-  pids+=($!)
+  pids+=("$!")
+  processes+=(--process "$name:$!")
   for _ in $(seq 600); do # index builds take a few seconds
     grep -q '^listening on ' "$out" && break
     kill -0 "${pids[-1]}" 2>/dev/null || { echo "$name exited" >&2; exit 1; }
@@ -106,7 +133,7 @@ start_cluster() {
     coord_flags+=(--replicas "$addrs" --hedge-ms "$HEDGE_MS")
   fi
   # Small worker pool and queue so the top rates show Overloaded rather than unbounded waits.
-  start coordinator coordinator --workers 8 --max-queue 16 "${coord_flags[@]}"
+  start coordinator coordinator --workers "$workers" --max-queue 16 "${coord_flags[@]}"
 }
 
 for qps in $qps_list; do
@@ -118,7 +145,18 @@ for qps in $qps_list; do
   fi
   start_cluster "$@"
   printf '%s qps=%s: ' "$label" "$qps"
-  "$bin" loadgen --port "$port" --qps "$qps" --duration "$duration" \
+  runner=()
+  if [[ $measure_cpu == 1 || -n $profile ]]; then
+    runner=(python3 scripts/measure_cluster.py "${processes[@]}")
+    if [[ $measure_cpu == 1 ]]; then
+      runner+=(--cpu "$results/$label-$qps.cpu" --fanout-threads "$((3 * workers))")
+    fi
+    if [[ -n $profile ]]; then
+      runner+=(--profile "$profile" --profile-dir "$results/$label-$qps.perf")
+    fi
+    runner+=(--)
+  fi
+  "${runner[@]}" "$bin" loadgen --port "$port" --qps "$qps" --duration "$duration" \
     --queries "$data/queries.txt" --budget-us "$budget_us" --connections 48 \
     --out "$results/$label-$qps.csv" 2>&1 | sed 's/^loadgen: //'
   stop_cluster

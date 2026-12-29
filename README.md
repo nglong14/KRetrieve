@@ -63,6 +63,11 @@ the same corpus print identical checksums:
 ./build/search_bench --input bench/data/corpus.tsv --iterations 10000
 ```
 
+For search-only hardware counters, call graphs and the 4–32 worker comparison at
+1,000 offered QPS, see [Search and coordinator profiling](bench/profiling.md).
+The [worker sweep results](bench/worker-sweep.md) separate untraced performance
+from sampled queue, RPC and search latencies.
+
 ## Run three shards
 
 Use the example `corpus.tsv` above. Start the shards in the background, then run the coordinator:
