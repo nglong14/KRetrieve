@@ -47,7 +47,67 @@ for class in rare common mixed; do
   grep -q "^class=$class .*qps=[0-9]" "$root/run1" || fail "missing qps for class $class"
   grep -q "^class=$class .*p50_us=[0-9]" "$root/run1" || fail "missing p50 for class $class"
   grep -q "^class=$class .*p99_us=[0-9]" "$root/run1" || fail "missing p99 for class $class"
+
+  "$bin" --input "$root/corpus.tsv" --iterations 200 --class "$class" >"$root/selected"
+  [[ $(grep -c '^class=' "$root/selected") == 1 ]] || fail "expected one selected class"
+  [[ $(checksum "$root/selected" "$class") == "$c1" ]] || fail "selected checksum differs"
 done
+
+# Exercise the same control handshake as perf without requiring perf privileges.
+mkdir "$root/perf"
+mkfifo "$root/perf/ctl" "$root/perf/ack"
+exec {ctl_fd}<>"$root/perf/ctl"
+exec {ack_fd}<>"$root/perf/ack"
+(
+  for expected in enable disable; do
+    read -r -t 5 -u "$ctl_fd" command || fail "missing perf $expected command"
+    [[ $command == "$expected" ]] || fail "expected perf $expected, got $command"
+    printf 'ack\n\0' >&"$ack_fd"
+  done
+) &
+controller=$!
+"$bin" --input "$root/corpus.tsv" --class common --iterations 200 --perf-control "$root/perf" \
+  >"$root/profile"
+wait "$controller"
+grep -Eq '^class=common iterations=200 elapsed_us=[0-9]+ total_hits=1000$' "$root/profile" ||
+  fail "incorrect profile totals"
+
+# Test stat parsing and automatic sampling lengths on CI machines without perf.
+cat >"$root/fake-perf" <<'EOF'
+#!/usr/bin/env bash
+set -eu
+mode=$1
+shift
+case "$mode" in
+  --version) echo "mock perf"; exit ;;
+  report) echo "mock report"; exit ;;
+esac
+while [[ $1 != -- ]]; do
+  if [[ $1 == -o ]]; then output=$2; fi
+  shift
+done
+shift
+while (( $# )); do
+  case "$1" in
+    --class) query_class=$2 ;;
+    --iterations) queries=$2 ;;
+  esac
+  shift
+done
+if [[ $mode == stat ]]; then
+  printf '1200;;cycles:u;1;100.00;;\n60;;cache-misses:u;1;100.00;;\n' >"$output"
+else
+  # The measured time below is 1000 us/query, so recording needs 1001 queries.
+  [[ $mode == record && $queries == 1001 ]] || exit 1
+fi
+echo "class=$query_class iterations=$queries elapsed_us=$((queries * 1000)) total_hits=1"
+EOF
+chmod +x "$root/fake-perf"
+PERF="$root/fake-perf" SEARCH_BENCH="$bin" ITERATIONS=3 RARE_ITERATIONS=6 RECORD_ITERATIONS= \
+  bash "$(dirname "$0")/../scripts/search_perf.sh" "$root/output" "$root/corpus.tsv" >"$root/summary"
+grep -qx $'rare\t6\t200.000000\t10.000000' "$root/summary" || fail "bad rare counters"
+grep -qx $'common\t3\t400.000000\t20.000000' "$root/summary" || fail "bad common counters"
+grep -qx 'mock report' "$root/output/mixed.report.txt" || fail "missing mixed report"
 
 # Every term sharing one document frequency leaves rare/common indistinguishable.
 printf '1\talpha beta gamma\n2\talpha beta gamma\n3\talpha beta gamma\n' >"$root/novar.tsv"
@@ -56,6 +116,9 @@ expect_fail 1 --input "$root/novar.tsv"
 expect_fail 2
 expect_fail 2 --input "$root/corpus.tsv" --iterations 0
 expect_fail 2 --input "$root/corpus.tsv" --k 0
+expect_fail 2 --input "$root/corpus.tsv" --class invalid
+expect_fail 2 --input "$root/corpus.tsv" --perf-control "$root/perf"
+expect_fail 1 --input "$root/corpus.tsv" --class common --perf-control "$root/missing"
 expect_fail 1 --input "$root/missing.tsv"
 
 echo "search_bench CLI OK"
